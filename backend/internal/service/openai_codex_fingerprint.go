@@ -53,6 +53,34 @@ func applyStagedCodexFingerprintHeaders(c *gin.Context, account *Account, h http
 	applyCodexFingerprintHeaders(h, stagedCodexFingerprintIDs(c, account))
 }
 
+// applyStagedCodexFingerprintWSHeaders keeps the WebSocket-specific header
+// contract intact. HTTP/SSE projection removes legacy aliases and sets the SSE
+// Accept value; WS retains its existing session/conversation negotiation.
+func applyStagedCodexFingerprintWSHeaders(c *gin.Context, account *Account, h http.Header) {
+	ids := stagedCodexFingerprintIDs(c, account)
+	if ids == nil {
+		return
+	}
+	if ids.mode != codexFingerprintDevice {
+		applyCodexFingerprintHeaders(h, ids)
+		return
+	}
+	h.Set("x-codex-installation-id", ids.installationID)
+	h.Set("session-id", ids.sessionID)
+	h.Set("session_id", ids.sessionID)
+	h.Set("thread-id", ids.threadID)
+	h.Set("x-client-request-id", ids.threadID)
+	h.Set("x-codex-window-id", ids.windowID)
+	rewriteCodexTurnMetadataFields(h, map[string]any{
+		"installation_id":         ids.installationID,
+		"session_id":              ids.sessionID,
+		"thread_id":               ids.threadID,
+		"turn_id":                 ids.turnID,
+		"window_id":               ids.windowID,
+		"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
+	})
+}
+
 func applyStagedCodexFingerprintClientMetadata(c *gin.Context, account *Account, reqBody map[string]any) bool {
 	return applyCodexFingerprintClientMetadata(reqBody, stagedCodexFingerprintIDs(c, account))
 }
@@ -257,6 +285,20 @@ func resolveConvergedThreadID(seed, clientSessionID string) string {
 	return deriveStableUUIDv4("sub2api:codex-thread-id:v2:" + seed + ":" + clientSessionID)
 }
 
+// resolveConvergedDeviceSessionID 在 device 模式下按客户端原始会话标识派生会话级恒定 UUID。
+// 同一本地会话多轮保持恒定，不同本地会话得到不同伪 UUID；原始 session ID 不会出站。
+// 未提供会话标识时回退为账号级稳定会话 ID，保证出站头与体始终具备完整会话字段。
+func resolveConvergedDeviceSessionID(seed, clientSessionID string) string {
+	if seed == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(clientSessionID)
+	if trimmed == "" {
+		return deriveStableUUIDv4("sub2api:codex-device-session-id:v1:" + seed + ":default")
+	}
+	return deriveStableUUIDv4("sub2api:codex-device-session-id:v1:" + seed + ":" + trimmed)
+}
+
 // codexFingerprintIDs 收敛后的完整 ID 集合。
 // 由 resolveCodexFingerprintIDs 一次性生成，同一个实例在头改写和体改写之间共享，
 // 确保所有载体中的 turn_id 等随机字段一致。体改写时还会补记原始
@@ -301,6 +343,13 @@ func resolveCodexFingerprintIDs(account *Account, clientSessionID string, mode c
 
 	switch mode {
 	case codexFingerprintDevice:
+		// 设备级收敛（严格对齐官方 Codex 会话图）：
+		// installation_id 全账号恒定；session/thread/window/prompt_cache_key 按客户端会话派生，
+		// 同一本地会话稳定、不同本地会话独立（session_id == thread_id，prompt_cache_key == session_id）。
+		ids.sessionID = resolveConvergedDeviceSessionID(seed, clientSessionID)
+		ids.threadID = ids.sessionID
+		ids.windowID = ids.threadID + ":0"
+		ids.turnID = uuid.Must(uuid.NewV7()).String()
 		return ids
 
 	case codexFingerprintSession:
@@ -338,6 +387,12 @@ func extractClientSessionID(h http.Header) string {
 // 结合账号配置一次性解析收敛 ID 集合。调用方应将返回的 ids 同时传给
 // applyCodexFingerprintHeaders 和 applyCodexFingerprintClientMetadata。
 func resolveCodexFingerprintIDsFromRequest(account *Account, clientHeaders http.Header) *codexFingerprintIDs {
+	return resolveCodexFingerprintIDsFromRequestWithBody(account, clientHeaders, "")
+}
+
+// resolveCodexFingerprintIDsFromRequestWithBody also accepts body session
+// metadata for clients that do not send a session header.
+func resolveCodexFingerprintIDsFromRequestWithBody(account *Account, clientHeaders http.Header, bodySessionID string) *codexFingerprintIDs {
 	if account == nil {
 		return nil
 	}
@@ -349,7 +404,19 @@ func resolveCodexFingerprintIDsFromRequest(account *Account, clientHeaders http.
 	if clientHeaders != nil {
 		clientSessionID = extractClientSessionID(clientHeaders)
 	}
+	if strings.TrimSpace(clientSessionID) == "" {
+		clientSessionID = strings.TrimSpace(bodySessionID)
+	}
 	return resolveCodexFingerprintIDs(account, clientSessionID, mode)
+}
+
+func deleteCodexLegacyHeaderAliases(h http.Header) {
+	for key := range h {
+		switch strings.ToLower(strings.TrimSpace(key)) {
+		case "session_id", "thread_id", "conversation_id", "conversation-id":
+			delete(h, key)
+		}
+	}
 }
 
 // applyCodexFingerprintHeaders 按预计算的收敛 ID 改写出站 HTTP 头中的设备指纹。
@@ -363,8 +430,25 @@ func applyCodexFingerprintHeaders(h http.Header, ids *codexFingerprintIDs) {
 	h.Set("x-codex-installation-id", ids.installationID)
 
 	if ids.mode == codexFingerprintDevice {
+		// 严格对齐官方 Codex HTTP 头形态：移除兼容层产生的下划线 session_id 与
+		// 非官方 Conversation_id 头，仅保留连字符 session-id / thread-id 等原生头。
+		deleteCodexLegacyHeaderAliases(h)
+		h.Set("session-id", ids.sessionID)
+		h.Set("thread-id", ids.threadID)
+		h.Set("x-client-request-id", ids.threadID)
+		h.Set("x-codex-window-id", ids.windowID)
+		h.Set("accept", "text/event-stream")
+
+		if strings.TrimSpace(h.Get("x-codex-turn-metadata")) == "" {
+			h.Set("x-codex-turn-metadata", "{}")
+		}
 		rewriteCodexTurnMetadataFields(h, map[string]any{
-			"installation_id": ids.installationID,
+			"installation_id":         ids.installationID,
+			"session_id":              ids.sessionID,
+			"thread_id":               ids.threadID,
+			"turn_id":                 ids.turnID,
+			"window_id":               ids.windowID,
+			"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
 		})
 		return
 	}
@@ -441,18 +525,28 @@ func applyCodexFingerprintToClientMetadataMap(existing map[string]any, ids *code
 		return false
 	}
 
-	modified := false
-
 	if ids.installationID != "" {
 		existing["x-codex-installation-id"] = ids.installationID
-		modified = true
 	}
 
 	if ids.mode == codexFingerprintDevice {
+		existing["session_id"] = ids.sessionID
+		existing["thread_id"] = ids.threadID
+		existing["turn_id"] = ids.turnID
+		existing["x-codex-window-id"] = ids.windowID
+		existing["originator"] = resolveCodexOutboundIdentity("").originator
+		if s, ok := existing["x-codex-turn-metadata"].(string); !ok || strings.TrimSpace(s) == "" {
+			existing["x-codex-turn-metadata"] = "{}"
+		}
 		rewriteClientMetadataEmbeddedTurnMetadata(existing, map[string]any{
-			"installation_id": ids.installationID,
+			"installation_id":         ids.installationID,
+			"session_id":              ids.sessionID,
+			"thread_id":               ids.threadID,
+			"turn_id":                 ids.turnID,
+			"window_id":               ids.windowID,
+			"turn_started_at_unix_ms": ids.turnStartedAtUnixMs,
 		})
-		return modified
+		return true
 	}
 
 	// session / full 模式
@@ -511,8 +605,18 @@ func shouldRewriteCodexFingerprintPromptCacheKey(ids *codexFingerprintIDs, promp
 }
 
 func applyCodexFingerprintPromptCacheKey(reqBody map[string]any, ids *codexFingerprintIDs) bool {
-	if reqBody == nil {
+	if reqBody == nil || ids == nil {
 		return false
+	}
+	if ids.mode == codexFingerprintDevice {
+		if ids.sessionID == "" {
+			return false
+		}
+		if cur, ok := reqBody["prompt_cache_key"].(string); ok && cur == ids.sessionID {
+			return false
+		}
+		reqBody["prompt_cache_key"] = ids.sessionID
+		return true
 	}
 	promptCacheKey, ok := reqBody["prompt_cache_key"].(string)
 	if !ok || strings.TrimSpace(promptCacheKey) == "" || !shouldRewriteCodexFingerprintPromptCacheKey(ids, promptCacheKey) {
@@ -569,7 +673,16 @@ func applyCodexFingerprintClientMetadataRaw(body []byte, ids *codexFingerprintID
 		modified = true
 	}
 	promptCacheKey := gjson.GetBytes(body, "prompt_cache_key")
-	if promptCacheKey.Exists() && promptCacheKey.Type == gjson.String && strings.TrimSpace(promptCacheKey.String()) != "" && shouldRewriteCodexFingerprintPromptCacheKey(ids, promptCacheKey.String()) {
+	if ids.mode == codexFingerprintDevice {
+		if ids.sessionID != "" && (promptCacheKey.Type != gjson.String || promptCacheKey.String() != ids.sessionID) {
+			rewritten, err := sjson.SetBytes(next, "prompt_cache_key", ids.sessionID)
+			if err != nil {
+				return body, false, fmt.Errorf("splice device prompt_cache_key: %w", err)
+			}
+			next = rewritten
+			modified = true
+		}
+	} else if promptCacheKey.Exists() && promptCacheKey.Type == gjson.String && strings.TrimSpace(promptCacheKey.String()) != "" && shouldRewriteCodexFingerprintPromptCacheKey(ids, promptCacheKey.String()) {
 		rewritten, err := sjson.SetBytes(next, "prompt_cache_key", ids.sessionID)
 		if err != nil {
 			return body, false, fmt.Errorf("splice converged prompt_cache_key: %w", err)

@@ -651,7 +651,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
-			fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+			bodySessionID := ""
+			if clientMetadata, ok := decoded["client_metadata"].(map[string]any); ok {
+				bodySessionID, _ = clientMetadata["session_id"].(string)
+			}
+			fpIDs := resolveCodexFingerprintIDsFromRequestWithBody(account, clientHeaders, bodySessionID)
 			if fpIDs != nil {
 				if applyCodexFingerprintClientMetadata(decoded, fpIDs) {
 					markDecodedModified()
@@ -1757,7 +1761,13 @@ func (s *OpenAIGatewayService) buildUpstreamRequest(ctx context.Context, c *gin.
 
 		if compatMessagesBridge {
 			req.Header.Del("OpenAI-Beta")
-			req.Header.Del("originator")
+			if ids := stagedCodexFingerprintIDs(c, account); ids != nil && ids.mode == codexFingerprintDevice {
+				// Device-mode client_metadata carries the native originator. Keep
+				// the HTTP header in sync instead of sending contradictory identity.
+				req.Header.Set("originator", resolveCodexOutboundIdentity("").originator)
+			} else {
+				req.Header.Del("originator")
+			}
 		} else {
 			stripOpenAILegacyResponsesBeta(req.Header)
 			req.Header.Set("originator", resolveOpenAIUpstreamOriginator(c, isCodexCLI))

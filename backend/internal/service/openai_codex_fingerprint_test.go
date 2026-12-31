@@ -199,13 +199,20 @@ func TestApplyCodexFingerprintHeaders_DeviceMode(t *testing.T) {
 	ids := resolveCodexFingerprintIDsFromRequest(account, nil)
 	applyCodexFingerprintHeaders(h, ids)
 
+	h.Set("session_id", "client-underscore")
+	applyCodexFingerprintHeaders(h, ids)
+
 	assert.Equal(t, "converged-device", h.Get("x-codex-installation-id"), "installation_id 应收敛")
-	assert.Equal(t, "user-window:0", h.Get("x-codex-window-id"), "device 模式不改写 window_id")
+	assert.Equal(t, ids.sessionID, h.Get("session-id"), "device 模式输出会话级收敛 session-id")
+	assert.Equal(t, ids.sessionID, h.Get("thread-id"))
+	assert.Equal(t, ids.windowID, h.Get("x-codex-window-id"), "device 模式 window_id 随会话收敛")
+	_, hasUnderscore := h["Session_id"]
+	assert.False(t, hasUnderscore, "device 模式不发送下划线 session_id 头")
 
 	var meta map[string]any
 	require.NoError(t, json.Unmarshal([]byte(h.Get("x-codex-turn-metadata")), &meta))
 	assert.Equal(t, "converged-device", meta["installation_id"])
-	assert.Equal(t, "user-session", meta["session_id"], "device 模式不改写 session_id")
+	assert.Equal(t, ids.sessionID, meta["session_id"], "device 模式 turn metadata session_id 同步收敛")
 	assert.Equal(t, "seccomp", meta["sandbox"], "非指纹字段保留原样")
 }
 
@@ -434,7 +441,10 @@ func TestApplyCodexFingerprintClientMetadata_DeviceMode(t *testing.T) {
 	cm, ok := reqBody["client_metadata"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "converged-device", cm["x-codex-installation-id"])
-	assert.Equal(t, "user-session", cm["session_id"], "device 模式不改 session_id")
+	assert.Equal(t, ids.sessionID, cm["session_id"], "device 模式 session_id 收敛为会话级伪 UUID")
+	assert.Equal(t, ids.threadID, cm["thread_id"])
+	assert.NotEmpty(t, cm["turn_id"])
+	assert.NotEmpty(t, cm["originator"])
 
 	turnMetaStr, ok := cm["x-codex-turn-metadata"].(string)
 	require.True(t, ok)
@@ -697,11 +707,11 @@ func TestApplyCodexFingerprintPromptCacheKey_Negatives(t *testing.T) {
 			wantCacheKey: "body-session",
 		},
 		{
-			name:         "device mode preserves key",
+			name:         "device mode rewrites key to session id",
 			body:         []byte(`{"prompt_cache_key":"body-session","client_metadata":{"session_id":"body-session"}}`),
 			ids:          deviceIDs,
 			wantExists:   true,
-			wantCacheKey: "body-session",
+			wantCacheKey: deviceIDs.sessionID,
 		},
 		{
 			name:          "off mode preserves body",

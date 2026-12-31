@@ -193,7 +193,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if c != nil && c.Request != nil {
 				clientHeaders = c.Request.Header
 			}
-			fpIDs := resolveCodexFingerprintIDsFromRequest(account, clientHeaders)
+			bodySessionID := gjson.GetBytes(body, "client_metadata.session_id").String()
+			fpIDs := resolveCodexFingerprintIDsFromRequestWithBody(account, clientHeaders, bodySessionID)
 			if fpIDs != nil {
 				fpBody, fpChanged, fpErr := applyCodexFingerprintClientMetadataRaw(body, fpIDs)
 				if fpErr != nil {
